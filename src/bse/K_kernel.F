@@ -266,8 +266,6 @@ subroutine K_kernel(iq,Ken,Xk,q,X,Xw,W_bss)
    if (l_dynamic_kernel) then
      if (.not.l_dir_alg) call error('[BSE MPA] Dynamic kernel requires the direct correlation algorithm')
      call K_screened_interaction_mpa(X,Xw,q,io_X_err)
-     ! Prepare retained or disk-backed coefficients before the transition loops.
-     if (io_X_err==0) call K_mpa_load_if_needed(X,Xw,q)
    else
      ! Static screening: construct the ordinary BS_W matrix.
      call K_screened_interaction(X,Xw,q,io_X_err)
