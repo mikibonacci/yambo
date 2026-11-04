@@ -142,6 +142,8 @@ module BS
  ! Dynamic BSE frequency and broadening
  real(SP):: BS_dyn_omega
  real(SP):: BS_dyn_eta
+ ! Fixed exciton binding energy for the dynamic kernel (0: not used)
+ real(SP):: BS_dyn_EBE
  ! Dynamic MPA kernels are evaluated for every ordered transition pair.
  logical :: BS_dyn_kernel_full=.FALSE.
  ! Project the ordered dynamic matrix onto its Hermitian part before solving.

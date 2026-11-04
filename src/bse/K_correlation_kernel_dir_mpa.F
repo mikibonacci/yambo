@@ -15,7 +15,7 @@ function K_correlation_kernel_dir_mpa(i_block,i_p,i_pmq, i_k, i_kmq, Ken, omega_
  !
  use pars,         ONLY:SP,cZERO,pi
  use units,        ONLY:HA2EV
- use BS,           ONLY:BS_blk
+ use BS,           ONLY:BS_blk,BS_dyn_EBE
  use mpa_m,        ONLY:MPA_E_store,MPA_R_store,MPA_V_store
  use R_lattice,    ONLY:DEV_VAR(G_m_G),DEV_VAR(g_rot)
  use wrapper,      ONLY:Vstar_dot_V_gpu,M_by_V_gpu
@@ -109,8 +109,14 @@ function K_correlation_kernel_dir_mpa(i_block,i_p,i_pmq, i_k, i_kmq, Ken, omega_
    z_cv_prime=cZERO
    z_c_prime_v=cZERO
  else
-   z_cv_prime=cmplx(omega_s-d_cv_prime,eta,kind=SP)
-   z_c_prime_v=cmplx(omega_s-d_c_prime_v,eta,kind=SP)
+   if (BS_dyn_EBE/=0._SP) then
+     ! Fixed binding energy: same frequency argument for every element
+     z_cv_prime=cmplx(-BS_dyn_EBE,eta,kind=SP)
+     z_c_prime_v=cmplx(-BS_dyn_EBE,eta,kind=SP)
+   else
+     z_cv_prime=cmplx(omega_s-d_cv_prime,eta,kind=SP)
+     z_c_prime_v=cmplx(omega_s-d_c_prime_v,eta,kind=SP)
+   endif
  endif
  !
  ! W_pole is a workspace.  The pole matrix is rebuilt for every pole,
