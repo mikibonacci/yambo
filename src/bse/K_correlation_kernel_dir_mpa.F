@@ -339,10 +339,12 @@ subroutine K_mpa_load_if_needed(X,Xw,q,l_loaded)
    YAMBO_ALLOC(MPA_R_store(iq)%blc,(X%ng,X%ng,X%mpa_npoles))
    MPA_E_store(iq)%blc=MPA_E_par(1)%blc
    MPA_R_store(iq)%blc=MPA_R_par(1)%blc
+#ifdef _GPU
    if (have_gpu) then
      YAMBO_ALLOC_GPU_SOURCE(DEV_VAR(MPA_E_store(iq)%blc),MPA_E_store(iq)%blc)
      YAMBO_ALLOC_GPU_SOURCE(DEV_VAR(MPA_R_store(iq)%blc),MPA_R_store(iq)%blc)
    endif
+#endif
  enddo
  if (present(l_loaded)) l_loaded=load_ok
  !
