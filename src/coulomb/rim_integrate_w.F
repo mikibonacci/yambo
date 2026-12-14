@@ -17,7 +17,7 @@
 !     - explicit handling of precision (e.g. 2.0_SP instead of 2.0)
 !     - too long, splitting ??
 !
-subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
+subroutine rim_integrate_w(iq,iw_a,iw_b,qr,qr_d,N_out,em1_anis,Xw)
  !
  use pars,          ONLY:SP,DP,pi,zero_dfl
  use com,           ONLY:msg
@@ -32,7 +32,7 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
  !
 #include<y_memory.h>
  !
- integer      :: iq,N_out
+ integer      :: iq,iw_a,iw_b,N_out
  real(SP)     :: em1_anis(3),qtmp(3),qr_rlu(3)
  real(SP)     :: qr(3,RIM_n_rand_pts)
  real(SP) DEV_ATTR :: qr_d(3,RIM_n_rand_pts)
@@ -41,7 +41,15 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
  !
  ! Work Space
  !
- integer    :: i1,i1min,i2,i2min,i2max,i3,iw,j,s1,s2
+ integer    :: i1,i1min,i2,i2min,i2max,i3,iw,j,s1,s2,itask,ntask
+ logical    :: l_metal_slab,l_fast
+ character(8) :: env_val
+ integer    :: ist,ip,n_pairs
+ integer, allocatable :: pair_i1(:),pair_i2(:)
+ complex(DP), allocatable :: coefp(:,:),accp(:)
+ real(SP), allocatable :: qrl(:,:)
+ real(DP), allocatable :: r1p(:),vs1p(:)
+ real(DP)   :: vs1
  real(DP), allocatable :: vslab(:,:)
  real(DP), allocatable DEV_ATTR :: vslab_d(:,:)
  real(DP)   :: r1,rfac
@@ -160,7 +168,51 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
  end if
  !
  !
- do iw=1,Xw%n_freqs
+#ifndef _GPU
+ !
+ ! Fast CPU path: one DGEMM per block of random points for the polynomial,
+ ! see rim_w_kernel. YAMBO_RIMW_REF=1 in the environment selects the
+ ! original point-by-point loop below (reference for testing).
+ !
+ l_fast=.true.
+ call get_environment_variable('YAMBO_RIMW_REF',env_val,status=ist)
+ if (ist==0.and.len_trim(env_val)>0) l_fast=.false.
+ !
+ if (l_fast) then
+   !
+   n_pairs=0
+   do i1=i1min,RIM_W_ng
+     do i2=i1min,RIM_W_ng
+       if (RIM_W_is_diagonal.and.i1/=i2) cycle
+       n_pairs=n_pairs+1
+     enddo
+   enddo
+   allocate(pair_i1(n_pairs),pair_i2(n_pairs),coefp(20,n_pairs),accp(n_pairs))
+   ip=0
+   do i1=i1min,RIM_W_ng
+     do i2=i1min,RIM_W_ng
+       if (RIM_W_is_diagonal.and.i1/=i2) cycle
+       ip=ip+1
+       pair_i1(ip)=i1
+       pair_i2(ip)=i2
+     enddo
+   enddo
+   !
+   do iw=iw_a,iw_b
+     do ip=1,n_pairs
+       coefp(:,ip)=f_coeff(:,pair_i1(ip),pair_i2(ip),iq,iw)
+     enddo
+     call rim_w_kernel(RIM_n_rand_pts,RIM_W_ng,n_pairs,pair_i1,pair_i2,qr,vslab,coefp,accp)
+     do ip=1,n_pairs
+       aux_RIM_W(iw,pair_i1(ip),pair_i2(ip))=cmplx(rfac*accp(ip),KIND=SP)
+     enddo
+   enddo
+   !
+   deallocate(pair_i1,pair_i2,coefp,accp)
+   !
+ else
+#endif
+ do iw=iw_a,iw_b
    !
    !DEV_OMP parallel do default(shared), private(i1,i2,i3,func,RIM_acc), &
    !DEV_OMP & collapse(2)
@@ -204,10 +256,13 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
    !DEV_OMP end parallel do
    !
  enddo
+#ifndef _GPU
+ endif
+#endif
  !
  !if (have_gpu) call devxlib_memcpy_d2h(aux_RIM_W,DEV_VAR(aux_RIM_W))
  !
- RIM_W(:,iq,:,:)=aux_RIM_W(:,:,:)
+ RIM_W(iw_a:iw_b,iq,:,:)=aux_RIM_W(iw_a:iw_b,:,:)
  !
 #ifdef _GPU
  YAMBO_FREE_GPU(DEV_VAR(vslab))
@@ -215,9 +270,36 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
  !
  if (iq>1) return
  !
+ ! Quantities that depend only on the random point: computed once here and
+ ! used by the head and by the wings, for all the frequencies of the chunk.
+ !
+ YAMBO_ALLOC(qrl,(3,RIM_n_rand_pts))
+ YAMBO_ALLOC(r1p,(RIM_n_rand_pts))
+ YAMBO_ALLOC(vs1p,(RIM_n_rand_pts))
+ !
+ !$omp parallel do default(shared), private(i3,slab_vplane1,r1)
+ do i3=1,RIM_n_rand_pts
+   call c2a(v_in=qr(:,i3),v_out=qrl(:,i3),mode='ki2a')
+   r1=sqrt((qr(1,i3)*2._SP*pi/alat(1))**2+(qr(2,i3)*2._SP*pi/alat(2))**2 + &
+&          (qr(3,i3)*2._SP*pi/alat(3))**2)
+   slab_vplane1=sqrt((qr(idir(2),i3)*2.*pi/alat(idir(2)))**2 + &
+&                    (qr(idir(3),i3)*2.*pi/alat(idir(3)))**2)
+   r1p(i3)=r1
+   if (r1 < 1.e-5) then
+     vs1p(i3) = sqrt(4._DP*pi/q0_def_norm**2)
+     if (cut_is_slab)  vs1p(i3) = vs1p(i3)*sqrt(1.-exp(-q0_def_norm*lcut))
+   else
+     vs1p(i3) =sqrt(4._DP*pi/r1**2)
+     if (cut_is_slab) vs1p(i3) = vs1p(i3)*sqrt(1.-exp(-slab_vplane1*lcut))
+   endif
+ enddo
+ !$omp end parallel do
+ !
+ l_metal_slab=(trim(rimw_type)=="metal".and.cut_is_slab)
+ !
  ! head q == 0
  !
- do iw=1,Xw%n_freqs
+ do iw=iw_a,iw_b
    !
    RIM_acc=0._DP
    RIM_acc_anis=0._DP
@@ -230,7 +312,7 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
      case("semiconductor")
      do i1=1,RIM_n_rand_pts
        !
-       call c2a(v_in=qr(:,i1),v_out=qr_rlu(:),mode='ki2a')
+       qr_rlu(:)=qrl(:,i1)
        !
        slab_vplane1=sqrt((qr(idir(2),i1)*2._SP*pi/alat(idir(2)))**2 + &
 &                        (qr(idir(3),i1)*2._SP*pi/alat(idir(3)))**2)
@@ -302,7 +384,7 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
      case("Dirac")
      do i1=1,RIM_n_rand_pts
        !
-       call c2a(v_in=qr(:,i1),v_out=qr_rlu(:),mode='ki2a')
+       qr_rlu(:)=qrl(:,i1)
        !
        slab_vplane1=sqrt((qr(idir(2),i1)*2._SP*pi/alat(idir(2)))**2 + &
 &                        (qr(idir(3),i1)*2._SP*pi/alat(idir(3)))**2)
@@ -349,7 +431,7 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
      case("metal")
      do i1=1,RIM_n_rand_pts
        !
-       call c2a(v_in=qr(:,i1),v_out=qr_rlu(:),mode='ki2a')
+       qr_rlu(:)=qrl(:,i1)
        !
        func = f_coeff(1,1,1,1,1) + f_coeff(2,1,1,1,1)*abs(qr_rlu(1)) + f_coeff(3,1,1,1,1)  &
 &            *abs(qr_rlu(2)) + f_coeff(4,1,1,1,1)*abs(qr_rlu(3)) + f_coeff(5,1,1,1,1)      &
@@ -394,7 +476,7 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
        !     merge of the two cases?
      do i1=1,RIM_n_rand_pts
        !
-       call c2a(v_in=qr(:,i1),v_out=qr_rlu(:),mode='ki2a')
+       qr_rlu(:)=qrl(:,i1)
        !
        slab_vplane1=sqrt((qr(idir(2),i1)*2._SP*pi/alat(idir(2)))**2 + &
 &                        (qr(idir(3),i1)*2._SP*pi/alat(idir(3)))**2)
@@ -456,7 +538,7 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
      case("metal")
      !
      do i1=1,RIM_n_rand_pts
-       call c2a(v_in=qr(:,i1),v_out=qr_rlu(:),mode='ki2a')
+       qr_rlu(:)=qrl(:,i1)
        !
        r1=sqrt((qr(1,i1)*2._SP*pi/alat(1))**2+(qr(2,i1)*2._SP*pi/alat(2))**2 + &
 &              (qr(3,i1)*2._SP*pi/alat(3))**2)
@@ -530,9 +612,18 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
  !
  ! wings q == 0
  !
- do iw=1,Xw%n_freqs
-   do i2=2,RIM_W_ng
-    do i1=0,1 ! loop on both wings
+ ! The (iw,i2,wing) elements are independent of each other.
+ !
+ ntask=(iw_b-iw_a+1)*(RIM_W_ng-1)*2
+ !
+ !$omp parallel do default(shared), schedule(dynamic,1), &
+ !$omp &           private(itask,iw,i2,i1,s1,s2,i3,j,RIM_acc,func,qr_rlu,qtmp,r1, &
+ !$omp &                   slab_vz1,slab_vplane1,vslab2,vs1)
+ do itask=1,ntask
+     !
+     iw=iw_a+(itask-1)/(2*(RIM_W_ng-1))
+     i2=2+mod((itask-1)/2,RIM_W_ng-1)
+     i1=mod(itask-1,2)   ! both wings
      !
      s1 = i1 - i2 * (i1 - 1)
      s2 = i2 * i1 + (1 - i1)
@@ -541,10 +632,9 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
      !
      do i3=1,RIM_n_rand_pts
         !
-        call c2a(v_in=qr(:,i3),v_out=qr_rlu(:),mode='ki2a')
+        qr_rlu(:)=qrl(:,i3)
         !
-        r1=sqrt((qr(1,i3)*2._SP*pi/alat(1))**2+(qr(2,i3)*2._SP*pi/alat(2))**2 + &
-&              (qr(3,i3)*2._SP*pi/alat(3))**2)
+        r1=r1p(i3)
         !
         if ( r1 < 1e-5) then
           !
@@ -638,6 +728,8 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
         !
         !Evaluate func
         !
+        ! For metal slabs func is reassigned in all the branches below
+        if (.not.l_metal_slab) then
         func = f_coeff(1,s1,s2,iq,iw)                                             &
 &             + qr(1,i3)*(f_coeff(2,s1,s2,iq,iw)+qr(1,i3)*f_coeff(5,s1,s2,iq,iw)  &
 &             + 2._DP*qr(2,i3)*f_coeff(6,s1,s2,iq,iw))                            &
@@ -652,6 +744,8 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
 &             +qr(3,i3)**2*(qr(3,i3)*f_coeff(19,s1,s2,iq,iw)+3_DP*qr(1,i3)*       &
 &              f_coeff(17,s1,s2,iq,iw)+3_DP*qr(2,i3)*f_coeff(18,s1,s2,iq,iw))     &
 &             +6*qr(1,i3)*qr(2,i3)*qr(3,i3)*f_coeff(20,s1,s2,iq,iw)
+        !
+        endif
         !
         select case (trim(rimw_type))
         !
@@ -704,38 +798,137 @@ subroutine rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
         !
         end select
         !
-        r1=sqrt((qr(1,i3)*2.*pi/alat(1))**2+(qr(2,i3)*2.*pi/alat(2))**2 + &
-&              (qr(3,i3)*2.*pi/alat(3))**2)
-        slab_vplane1=sqrt((qr(idir(2),i3)*2.*pi/alat(idir(2)))**2 + &
-&                          (qr(idir(3),i3)*2.*pi/alat(idir(3)))**2)
-        !
-        if (r1 < 1.e-5) then
-          !
-          vslab(i3,1) = sqrt(4._DP*pi/q0_def_norm**2)
-          !
-          if (cut_is_slab)  vslab(i3,1) = vslab(i3,1)*sqrt(1.-exp(-q0_def_norm*lcut))
-          !
-        else
-          !
-          vslab(i3,1) =sqrt(4._DP*pi/r1**2)
-          !
-          if (cut_is_slab) vslab(i3,1) = vslab(i3,1)*sqrt(1.-exp(-slab_vplane1*lcut))
-          !
-        endif
+        vs1=vs1p(i3)
         !
         ! Accumulate Wc
         !
-        RIM_acc = RIM_acc + rfac*vslab(i3,1)**2*func*vslab(i3,i2)**2/(1._DP-  &
-&                  vslab(i3,1)*func*vslab(i3,i2))
+        RIM_acc = RIM_acc + rfac*vs1**2*func*vslab(i3,i2)**2/(1._DP-  &
+&                  vs1*func*vslab(i3,i2))
         !
      enddo
      RIM_W(iw,iq,s1,s2)=RIM_acc
      ! old version symmetrization RIM_W(iw,iq,i2,1)=RIM_W(iw,iq,s1,s2)
-    end do 
-   enddo
-   !
  enddo
+ !$omp end parallel do
  !
+ YAMBO_FREE(qrl)
+ YAMBO_FREE(r1p)
+ YAMBO_FREE(vs1p)
  YAMBO_FREE(vslab)
  !
 end subroutine
+!
+!KERNEL_BEGIN
+subroutine rim_w_kernel(n_rand,ng,n_pairs,pair_i1,pair_i2,qr,vslab,coef,acc)
+ !
+ ! For each (G,G') pair p of the list it returns the sum, over the random points, of
+ !
+ !   v1^2 * func * v2^2 / (1 - v1*func*v2),   v1=vslab(:,pair_i1(p)), v2=vslab(:,pair_i2(p))
+ !
+ ! where func is the cubic polynomial in qr with the coefficients coef(1:20,p),
+ !
+ !   func = sum_k coef(k,p)*mono_k(qr),
+ !
+ ! mono = 1, x, y, z, x^2, 2xy, 2zx, y^2, 2yz, z^2, x^3, 3x^2y, 3x^2z, 3y^2x, y^3, 3y^2z, 3z^2x, 3z^2y, z^3, 6xyz
+ !
+ ! The monomials depend only on the point: they are built once per block of
+ ! points and contracted with all the pair coefficients by a single DGEMM
+ ! (real and imaginary parts of coef stacked). The prefactor rfac is not included.
+ !
+ use pars,  ONLY:SP,DP
+ !
+ implicit none
+ !
+ integer,     intent(in)  :: n_rand,ng,n_pairs
+ integer,     intent(in)  :: pair_i1(n_pairs),pair_i2(n_pairs)
+ real(SP),    intent(in)  :: qr(3,n_rand)
+ real(DP),    intent(in)  :: vslab(n_rand,ng)
+ complex(DP), intent(in)  :: coef(20,n_pairs)
+ complex(DP), intent(out) :: acc(n_pairs)
+ !
+ integer, parameter :: nb=256
+ integer  :: ib,nblk,j0,nbl,j,p,k
+ real(DP) :: x,y,z,v1,v2,vv,fr,fi,dr,di,den,nr,ni,sr,si
+ real(DP), allocatable :: cmat(:,:),mono(:,:),fun(:,:),acc_loc(:,:)
+ !
+ acc=cmplx(0._DP,0._DP,DP)
+ if (n_pairs==0.or.n_rand==0) return
+ !
+ allocate(cmat(20,2*n_pairs))
+ do p=1,n_pairs
+   do k=1,20
+     cmat(k,p)         =real(coef(k,p),DP)
+     cmat(k,n_pairs+p) =aimag(coef(k,p))
+   enddo
+ enddo
+ !
+ nblk=(n_rand+nb-1)/nb
+ !
+ !$omp parallel default(shared), private(ib,j0,nbl,j,p,k,x,y,z,v1,v2,vv,fr,fi,dr,di,den,nr,ni,sr,si,mono,fun,acc_loc)
+ allocate(mono(nb,20),fun(nb,2*n_pairs),acc_loc(2,n_pairs))
+ acc_loc=0._DP
+ !$omp do schedule(static)
+ do ib=1,nblk
+   j0=(ib-1)*nb
+   nbl=min(nb,n_rand-j0)
+   do j=1,nbl
+     x=real(qr(1,j0+j),DP)
+     y=real(qr(2,j0+j),DP)
+     z=real(qr(3,j0+j),DP)
+     mono(j,1) =1._DP
+     mono(j,2) =x
+     mono(j,3) =y
+     mono(j,4) =z
+     mono(j,5) =x*x
+     mono(j,6) =2._DP*x*y
+     mono(j,7) =2._DP*z*x
+     mono(j,8) =y*y
+     mono(j,9) =2._DP*y*z
+     mono(j,10)=z*z
+     mono(j,11)=x*x*x
+     mono(j,12)=3._DP*x*x*y
+     mono(j,13)=3._DP*x*x*z
+     mono(j,14)=3._DP*y*y*x
+     mono(j,15)=y*y*y
+     mono(j,16)=3._DP*y*y*z
+     mono(j,17)=3._DP*z*z*x
+     mono(j,18)=3._DP*z*z*y
+     mono(j,19)=z*z*z
+     mono(j,20)=6._DP*x*y*z
+   enddo
+   call dgemm('N','N',nbl,2*n_pairs,20,1._DP,mono,nb,cmat,20,0._DP,fun,nb)
+   do p=1,n_pairs
+     sr=0._DP
+     si=0._DP
+     do j=1,nbl
+       v1=vslab(j0+j,pair_i1(p))
+       v2=vslab(j0+j,pair_i2(p))
+       vv=v1*v2
+       fr=fun(j,p)
+       fi=fun(j,n_pairs+p)
+       ! 1/(1-vv*func) = conjg(den)/|den|^2
+       dr=1._DP-vv*fr
+       di=-vv*fi
+       den=1._DP/(dr*dr+di*di)
+       nr=vv*vv*fr
+       ni=vv*vv*fi
+       sr=sr+(nr*dr+ni*di)*den
+       si=si+(ni*dr-nr*di)*den
+     enddo
+     acc_loc(1,p)=acc_loc(1,p)+sr
+     acc_loc(2,p)=acc_loc(2,p)+si
+   enddo
+ enddo
+ !$omp end do
+ !$omp critical(rim_w_kernel_acc)
+ do p=1,n_pairs
+   acc(p)=acc(p)+cmplx(acc_loc(1,p),acc_loc(2,p),DP)
+ enddo
+ !$omp end critical(rim_w_kernel_acc)
+ deallocate(mono,fun,acc_loc)
+ !$omp end parallel
+ !
+ deallocate(cmat)
+ !
+end subroutine rim_w_kernel
+!KERNEL_END

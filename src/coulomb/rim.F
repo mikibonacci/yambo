@@ -11,7 +11,7 @@ subroutine rim(mode,Xw)
  !
  use pars,          ONLY:SP,pi,DP
  use com,           ONLY:msg
- use parallel_m,    ONLY:PP_indexes,myid,PP_indexes_reset
+ use parallel_m,    ONLY:PP_indexes,myid,ncpu,PP_indexes_reset
  use parallel_int,  ONLY:PP_redux_wait,PARALLEL_index 
  use LIVE_t,        ONLY:live_timing
  use vec_operate,   ONLY:v_norm_square
@@ -34,8 +34,11 @@ subroutine rim(mode,Xw)
  ! Work Space
  !
  type(PP_indexes) :: px
- integer          :: iq
+ integer          :: iq,iw,iw_a,iw_b,n_local
+ real(SP)         :: w_item,w_cum,w_tot
+ integer, allocatable :: owner(:,:)
  real(SP)         :: em1_anis(3),G_radii,G_circ
+ real(SP), parameter :: w_iq1=3._SP
  !
  ! Random generator
  !
@@ -189,24 +192,60 @@ subroutine rim(mode,Xw)
 #endif
  endif
  !
- call PARALLEL_index(px,(/nqibz/))
- call live_timing('Momenta loop',px%n_of_elements(myid+1))
- !
- do iq=1,nqibz
-   if (.not.px%element_1D(iq)) cycle
+ if (mode == "x") then
    !
-   if (mode == "x") then
+   call PARALLEL_index(px,(/nqibz/))
+   call live_timing('Momenta loop',px%n_of_elements(myid+1))
+   !
+   do iq=1,nqibz
+     if (.not.px%element_1D(iq)) cycle
      call rim_integrate_v(iq,qr,em1_anis,N_out,N_out_G,G_radii,G_circ)
-   else if (mode == "c") then
-     !
-     call rim_integrate_w(iq,qr,qr_d,N_out,em1_anis,Xw)
-     !
-   endif
-   call live_timing(steps=1)
+     call live_timing(steps=1)
+   enddo
    !
- enddo
- !
- call live_timing()
+   call live_timing()
+   !
+ else if (mode == "c") then
+   !
+   ! RIM-W: the (q,frequency) elements are independent. They are listed
+   ! q-major and the list is cut in ncpu contiguous blocks of equal weight, so
+   ! that a task touches few q points (the point-dependent arrays of
+   ! rim_integrate_w are rebuilt once per q chunk). The q=1 elements also carry
+   ! the head and the wings and count more (w_iq1 times a normal element).
+   !
+   w_tot=real(Xw%n_freqs,SP)*(real(nqibz-1,SP)+w_iq1)
+   w_cum=0._SP
+   allocate(owner(nqibz,Xw%n_freqs))
+   do iq=1,nqibz
+     w_item=1._SP
+     if (iq==1) w_item=w_iq1
+     do iw=1,Xw%n_freqs
+       owner(iq,iw)=min(ncpu-1,int((w_cum+w_item/2._SP)/w_tot*real(ncpu,SP)))
+       w_cum=w_cum+w_item
+     enddo
+   enddo
+   n_local=count(owner==myid)
+   !
+   call live_timing('Momenta loop',n_local)
+   !
+   do iq=1,nqibz
+     iw_a=0
+     iw_b=-1
+     do iw=1,Xw%n_freqs
+       if (owner(iq,iw)/=myid) cycle
+       if (iw_a==0) iw_a=iw
+       iw_b=iw
+     enddo
+     if (iw_a==0) cycle
+     call rim_integrate_w(iq,iw_a,iw_b,qr,qr_d,N_out,em1_anis,Xw)
+     call live_timing(steps=iw_b-iw_a+1)
+   enddo
+   !
+   deallocate(owner)
+   !
+   call live_timing()
+   !
+ endif
  !
  if (mode == "x") call PP_redux_wait(RIM_qpg)
  if (mode == "c") call PP_redux_wait(RIM_W)
